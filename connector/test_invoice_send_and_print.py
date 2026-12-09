@@ -58,10 +58,13 @@ class Move:
 
 
 class Report:
-    def __init__(self, name, report_name="sf_connector.report_sf_invoice", model="account.move"):
+    def __init__(self, name, report_name="sf_connector.report_sf_invoice", model="account.move",
+                 report_id=None, is_invoice_report=False):
         self.name = name
         self.report_name = report_name
         self.model = model
+        self.id = report_id if report_id is not None else id(self)
+        self.is_invoice_report = is_invoice_report
 
 
 class FakeEnv(dict):
@@ -178,31 +181,129 @@ class DefaultReportTests(unittest.TestCase):
         self.assertEqual(self.send(Move(4, move_type="in_invoice", company=self.company)), "STANDARD")
 
 
-class WizardChoiceTests(unittest.TestCase):
-    """The Send wizard's choices: Odoo's standard layouts are removed for customer documents only."""
+class Reports(list):
+    """Stand-in for an ir.actions.report recordset: filtered() returns the same kind."""
+    def filtered(self, function):
+        return Reports([r for r in self if function(r)])
 
-    class Reports(list):
-        def filtered(self, function):
-            return WizardChoiceTests.Reports([r for r in self if function(r)])
+
+LLC_REPORT = Report("Invoice (mTab LLC)", report_id=11, is_invoice_report=True)
+GAMMA_REPORT = Report("Invoice (G.A.M.M.A)", report_id=12, is_invoice_report=True)
+OWN_BY_XMLID = {"sf_connector.report_sf_invoice_llc": LLC_REPORT, "sf_connector.report_sf_invoice_gamma": GAMMA_REPORT}
+
+
+def own_report_of(move):
+    """Stand-in for env.ref(move._sf_invoice_report_xmlid())."""
+    return OWN_BY_XMLID[move._sf_invoice_report_xmlid()]
+
+
+class WizardChoiceTests(unittest.TestCase):
+    """The Send wizard's choices: Odoo's standard layouts are removed for customer documents, and only the move's own
+    company report is offered (never the other company's)."""
 
     def setUp(self):
         self.module = load("account_move_under_test", "account_move.py", object)
+        self.llc, self.gamma = Company(1, "llc"), Company(2, "gamma")
+        self.reports = Reports([Report("Invoice PDF", "account.report_invoice_with_payments", report_id=1),
+                                Report("PDF without Payment", "account.report_invoice", report_id=2),
+                                LLC_REPORT, GAMMA_REPORT])
 
     def choices(self, moves):
-        reports = self.Reports([Report("Invoice PDF", "account.report_invoice_with_payments"),
-                                Report("PDF without Payment", "account.report_invoice"),
-                                Report("Original Bills", "account.report_original_vendor_bill")])
-        return [r.report_name for r in self.module.sf_without_standard_reports(reports, moves)]
+        return [r.name for r in self.module.sf_without_standard_reports(self.reports, moves, own_report_of)]
 
-    def test_customer_documents_get_no_standard_layout(self):
-        self.assertEqual(self.choices([Move(1)]), ["account.report_original_vendor_bill"])
-        self.assertEqual(self.choices([Move(1, move_type="out_refund")]), ["account.report_original_vendor_bill"])
+    def test_llc_invoice_gets_only_the_llc_report(self):
+        self.assertEqual(self.choices([Move(1, company=self.llc)]), ["Invoice (mTab LLC)"])
+
+    def test_gamma_invoice_gets_only_the_gamma_report(self):
+        self.assertEqual(self.choices([Move(1, company=self.gamma)]), ["Invoice (G.A.M.M.A)"])
+
+    def test_credit_notes_get_only_their_own_company_report(self):
+        self.assertEqual(self.choices([Move(1, move_type="out_refund", company=self.llc)]), ["Invoice (mTab LLC)"])
+        self.assertEqual(self.choices([Move(1, move_type="out_refund", company=self.gamma)]), ["Invoice (G.A.M.M.A)"])
+
+    def test_selection_across_companies_offers_each_own_report_only(self):
+        self.assertEqual(self.choices([Move(1, company=self.llc), Move(2, company=self.gamma)]),
+                         ["Invoice (mTab LLC)", "Invoice (G.A.M.M.A)"])
 
     def test_bills_keep_odoos_choices(self):
-        self.assertEqual(len(self.choices([Move(1, move_type="in_invoice")])), 3)
+        self.assertEqual(len(self.choices([Move(1, move_type="in_invoice", company=self.llc)])), 4)
 
     def test_mixed_selection_keeps_odoos_choices(self):
-        self.assertEqual(len(self.choices([Move(1), Move(2, move_type="in_invoice")])), 3)
+        self.assertEqual(len(self.choices([Move(1, company=self.llc), Move(2, move_type="in_invoice", company=self.llc)])), 4)
+
+    def test_no_customer_document_choice_is_empty(self):
+        for company in (self.llc, self.gamma):
+            self.assertTrue(self.choices([Move(1, company=company)]))
+
+
+class ReportFlagTests(unittest.TestCase):
+    """Odoo offers and checks invoice reports by is_invoice_report (account/models/account_move.py,
+    _get_available_action_reports; account/models/account_move_send.py, _check_invoice_report). Both company reports
+    must set it."""
+
+    def setUp(self):
+        import xml.etree.ElementTree as ET
+        tree = ET.parse(ROOT / "odoo_addons" / "sf_connector" / "report" / "report_invoice.xml")
+        self.records = {r.get("id"): r for r in tree.iter("record") if r.get("model") == "ir.actions.report"}
+
+    def flag(self, xmlid):
+        for field in self.records[xmlid].iter("field"):
+            if field.get("name") == "is_invoice_report":
+                return field.text.strip()
+        return None
+
+    def test_llc_report_is_an_invoice_report(self):
+        self.assertEqual(self.flag("report_sf_invoice_llc"), "True")
+
+    def test_gamma_report_is_an_invoice_report(self):
+        self.assertEqual(self.flag("report_sf_invoice_gamma"), "True")
+
+    def test_both_reports_render_the_same_template(self):
+        for xmlid in ("report_sf_invoice_llc", "report_sf_invoice_gamma"):
+            report_name = [f for f in self.records[xmlid].iter("field") if f.get("name") == "report_name"][0].text
+            self.assertEqual(report_name, "sf_connector.report_sf_invoice")
+
+
+class SendCheckTests(unittest.TestCase):
+    """Generate runs Odoo's _check_sending_data, which calls _check_invoice_report for every send, download-only
+    included. Its rule (account/models/account_move_send.py): the default report must be an invoice report. The
+    check is reproduced here with our default report, for both companies."""
+
+    @staticmethod
+    def check_invoice_report(default_report, pdf_report=None, available=True):
+        # The second condition of Odoo's _check_invoice_report; pdf_report is only checked when one is chosen.
+        if pdf_report is not None and not available:
+            return "error"
+        if not default_report.is_invoice_report:
+            return "error"
+        return "ok"
+
+    def setUp(self):
+        class Base:
+            def __init__(self, env):
+                self.env = env
+
+            def _get_default_pdf_report_id(self, move):
+                return "STANDARD"
+        self.module = load("account_move_send_under_test", "account_move_send.py", Base)
+
+    def default_for(self, company):
+        env = types.SimpleNamespace(ref=lambda xmlid: OWN_BY_XMLID[xmlid])
+        return self.module.AccountMoveSend(env)._get_default_pdf_report_id(Move(1, company=company))
+
+    def test_download_only_passes_for_llc(self):
+        self.assertEqual(self.check_invoice_report(self.default_for(Company(1, "llc"))), "ok")
+
+    def test_download_only_passes_for_gamma(self):
+        self.assertEqual(self.check_invoice_report(self.default_for(Company(2, "gamma"))), "ok")
+
+    def test_the_check_fails_without_the_flag(self):
+        # The state before this fix: the report is not an invoice report, so every Generate was refused.
+        self.assertEqual(self.check_invoice_report(Report("ours", report_id=99, is_invoice_report=False)), "error")
+
+    def test_default_is_the_move_company_report(self):
+        self.assertIs(self.default_for(Company(1, "llc")), LLC_REPORT)
+        self.assertIs(self.default_for(Company(2, "gamma")), GAMMA_REPORT)
 
 
 if __name__ == "__main__":

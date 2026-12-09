@@ -466,6 +466,16 @@ exists only after the upgrade.
    prints once, as plain text, with no brackets or italics. A line with a different description still prints the product
    name, then the description in brackets.
 
+## Upgrade to sf_connector 19.0.1.8.18 (Send wizard and Generate)
+
+1. `git pull --ff-only`, then Odoo: Apps → sf_connector → **Upgrade**. The two company invoice reports (mTab LLC and
+   G.A.M.M.A) change in the data (`is_invoice_report`), so the upgrade must run before the Send wizard works again.
+2. Check the Send wizard on one mTab LLC invoice and one G.A.M.M.A invoice (and one credit note of each). Each should
+   show its own company's report only, with no "Invoice PDF" or "PDF without Payment". Click **Generate** with both
+   "by Email" and "by Post" unticked (download only): the PDF downloads and no "not set up properly" error appears.
+3. Before 19.0.1.8.18, Generate was refused for customer invoices. Any invoice that was meant to be sent from the wizard
+   in that time needs sending again.
+
 ## Upgrade to sf_connector 19.0.1.8.17 (ownership of PDFs, lock after sent or paid, credit notes off)
 
 1. Odoo: Apps → sf_connector → **Upgrade**. New field `sf_pdf_attachment_ids` (empty on every invoice). The render key

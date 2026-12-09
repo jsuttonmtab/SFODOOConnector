@@ -13,11 +13,18 @@ SF_PDF_TYPES = ('out_invoice', 'out_refund')
 STANDARD_INVOICE_TEMPLATES = ('account.report_invoice_with_payments', 'account.report_invoice')
 
 
-def sf_without_standard_reports(reports, moves):
-    """The report choices for these moves, without Odoo's standard invoice layouts when they are all customer documents
-    (out_invoice or out_refund). Mixed or other documents keep the choices Odoo gives them."""
+SF_TEMPLATE = 'sf_connector.report_sf_invoice'
+
+
+def sf_without_standard_reports(reports, moves, own_report_of):
+    """The report choices for these moves. When they are all customer documents (out_invoice or out_refund): Odoo's
+    standard invoice layouts are removed, and our reports are kept only when they are the move's own company report
+    (own_report_of(move): mTab LLC for an LLC invoice, G.A.M.M.A for a G.A.M.M.A one). Mixed or other documents keep the
+    choices Odoo gives them."""
     if moves and all(move.move_type in SF_PDF_TYPES for move in moves):
-        return reports.filtered(lambda report: report.report_name not in STANDARD_INVOICE_TEMPLATES)
+        own = [own_report_of(move) for move in moves]
+        return reports.filtered(lambda report: report.report_name not in STANDARD_INVOICE_TEMPLATES and (
+            report.report_name != SF_TEMPLATE or any(report.id == r.id for r in own)))
     return reports
 
 # Company fields that change the printed invoice. A change to any of them makes the connector re-render the invoice
@@ -85,7 +92,8 @@ class AccountMove(models.Model):
 
     def _get_available_action_reports(self, is_invoice_report=True):
         return sf_without_standard_reports(
-            super()._get_available_action_reports(is_invoice_report=is_invoice_report), self)
+            super()._get_available_action_reports(is_invoice_report=is_invoice_report), self,
+            lambda move: self.env.ref(move._sf_invoice_report_xmlid()))
 
     def sf_format_date(self, value):
         """A date as the invoice prints it, e.g. "1 May 2026" (day without a leading zero)."""
