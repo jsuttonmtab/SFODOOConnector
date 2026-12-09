@@ -5,6 +5,7 @@ Run from the repo root:  python -m unittest connector.test_invoice_pdf
 import base64
 import hashlib
 import io
+import json
 import re
 import unittest
 from contextlib import redirect_stdout
@@ -12,6 +13,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 from connector import config
+import importlib.util
+import sys
+from pathlib import Path
+
 from connector.sf_invoices import attachment_name, invoice_targets, render_reason, write_invoice_pdfs
 from connector.test_finance_review import FakeOdoo
 
@@ -108,9 +113,16 @@ def tables(moves, sale_orders, lines=None, inv_lines=None):
     }
 
 
-def move(move_id, name, write_date=NEW, sent_at=None, checksum=None, move_type="out_invoice", render_key=RENDER_KEY):
+def move(move_id, name, write_date=NEW, sent_at=None, checksum=None, move_type="out_invoice", render_key=RENDER_KEY,
+         ids=None, is_move_sent=False, payment_state="not_paid"):
+    """ids: {opportunity Id: Attachment Id} of the files this connector created (sf_pdf_attachment_ids)."""
     return {"id": move_id, "name": name, "move_type": move_type, "state": "posted", "write_date": write_date,
-            "sf_pdf_checksum": checksum, "sf_pdf_sent_at": sent_at, "sf_pdf_render_key": render_key}
+            "sf_pdf_checksum": checksum, "sf_pdf_sent_at": sent_at, "sf_pdf_render_key": render_key,
+            "sf_pdf_attachment_ids": json.dumps(ids) if ids else None,
+            "is_move_sent": is_move_sent, "payment_state": payment_state}
+
+
+OURS = {OPP_A: "00Pa"}  # the recorded Id of our file on OPP_A (matches the attachment fixtures below)
 
 
 def order(order_id, opp):
@@ -173,7 +185,7 @@ class InvoicePdfTests(unittest.TestCase):
 
     def test_replacement_with_writeback_off_patches_only_the_attachment_body(self):
         with mock.patch.object(config, "SF_WRITEBACK", False):
-            m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale")
+            m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale", ids=OURS)
             odoo = FakeInvoiceOdoo(self.one_order_tables(m), {500: PDF})
             sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}])
             self.assertEqual(write_invoice_pdfs(sf, odoo, dry_run=False), 0)
@@ -185,7 +197,8 @@ class InvoicePdfTests(unittest.TestCase):
 
     def test_unchanged_is_skipped_without_rendering(self):
         sent_at = NEW  # sent after the invoice last changed: the fast path
-        m = move(500, "INV/2026/00478", write_date=OLD, sent_at=sent_at, checksum=hashlib.sha256(PDF).hexdigest())
+        m = move(500, "INV/2026/00478", write_date=OLD, sent_at=sent_at, checksum=hashlib.sha256(PDF).hexdigest(),
+                 ids=OURS)
         odoo = FakeInvoiceOdoo(self.one_order_tables(m), {500: PDF})
         sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": len(PDF)}])
         self.assertEqual(write_invoice_pdfs(sf, odoo, dry_run=False), 0)
@@ -196,7 +209,7 @@ class InvoicePdfTests(unittest.TestCase):
         # A template or company-settings change: the invoice itself is unchanged and was sent after its last change,
         # but the render key differs from the one recorded with the send, so the PDF is rendered again.
         m = move(500, "INV/2026/00478", write_date=OLD, sent_at=NEW, checksum=hashlib.sha256(PDF).hexdigest(),
-                 render_key="render-key-0")
+                 render_key="render-key-0", ids=OURS)
         odoo = FakeInvoiceOdoo(self.one_order_tables(m), {500: PDF})
         sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": len(PDF)}])
         write_invoice_pdfs(sf, odoo, dry_run=False)
@@ -210,7 +223,7 @@ class InvoicePdfTests(unittest.TestCase):
 
     def test_unchanged_after_render_writes_nothing_on_salesforce(self):
         # Changed since sent (so it is rendered), but the PDF is the same as the attachment: unchanged.
-        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum=hashlib.sha256(PDF).hexdigest())
+        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum=hashlib.sha256(PDF).hexdigest(), ids=OURS)
         odoo = FakeInvoiceOdoo(self.one_order_tables(m), {500: PDF})
         sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": len(PDF)}])
         write_invoice_pdfs(sf, odoo, dry_run=False)
@@ -220,7 +233,7 @@ class InvoicePdfTests(unittest.TestCase):
     def test_changed_invoice_replaces_the_same_attachment(self):
         # Reset to draft and posted again: the PDF changed. The attachment of the same name is replaced.
         new_pdf = pdf_bytes("S00478-reposted-with-new-date")
-        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum=hashlib.sha256(PDF).hexdigest())
+        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum=hashlib.sha256(PDF).hexdigest(), ids=OURS)
         odoo = FakeInvoiceOdoo(self.one_order_tables(m), {500: new_pdf})
         sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": len(PDF)}])
         failed = write_invoice_pdfs(sf, odoo, dry_run=False)
@@ -317,6 +330,7 @@ class RenderDecisionTests(unittest.TestCase):
 
     def sent_current(self, **kw):
         """A send recorded after the last change, with the current render key and the same PDF."""
+        kw.setdefault("ids", OURS)
         return move(500, "INV/2026/00478", write_date=OLD, sent_at=NEW, checksum=hashlib.sha256(PDF).hexdigest(), **kw)
 
     def attached(self):
@@ -324,7 +338,7 @@ class RenderDecisionTests(unittest.TestCase):
 
     def test_cleared_send_fields_render_and_replace_the_attachment(self):
         # The sent stamp and checksum cleared (the sandbox test): nothing to skip on, so the PDF is rendered and sent.
-        m = move(500, "INV/2026/00478", write_date=OLD, sent_at=None, checksum=None)
+        m = move(500, "INV/2026/00478", write_date=OLD, sent_at=None, checksum=None, ids=OURS)
         odoo = self.one_order(m)
         sf = self.attached()
         with redirect_stdout(io.StringIO()) as out:
@@ -403,6 +417,210 @@ class RenderDecisionTests(unittest.TestCase):
             write_invoice_pdfs(sf, odoo, dry_run=True, opportunity=OPP_A, refresh=True)
         self.assertEqual(sf.writes, [])
         self.assertEqual(odoo.tables["account.move"][0]["sf_pdf_sent_at"], NEW)  # not recorded either
+
+
+FOREIGN = {"Id": "01NS00000000001", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}  # a NetSuite/Celigo file
+
+
+class OwnershipAndLockTests(unittest.TestCase):
+    """19.0.1.8.17: only our own files are replaced (recorded Attachment Ids); a locked invoice is not replaced."""
+
+    def setUp(self):
+        patches = [
+            mock.patch.object(config, "SF_WRITEBACK", True),
+            mock.patch.object(config, "SF_INVOICE_PDF", True),
+            mock.patch.object(config, "SF_INVOICE_PDF_REFUNDS", True),
+            mock.patch.object(config, "SF_EXPECTED_ORG_ID", ORG),
+            mock.patch.object(config, "SF_REQUIRE_SANDBOX", True),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_sync(self, m, sf, refresh=False, dry_run=False, opportunity=None):
+        odoo = FakeInvoiceOdoo(tables([m], [order(10, OPP_A)], [line(100, 10)], [inv_line(1000, 500, [100])]),
+                               {500: PDF})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            failed = write_invoice_pdfs(sf, odoo, dry_run=dry_run, opportunity=opportunity, refresh=refresh)
+        return odoo, failed, out.getvalue()
+
+    def sent_current(self, **kw):
+        return move(500, "INV/2026/00478", write_date=OLD, sent_at=NEW, checksum=hashlib.sha256(PDF).hexdigest(), **kw)
+
+    def test_same_name_file_that_is_not_ours_is_left_untouched_and_logged(self):
+        sf = FakeOrgSF([dict(FOREIGN)])
+        odoo, failed, out = self.run_sync(move(500, "INV/2026/00478"), sf)
+        self.assertEqual(failed, 1)
+        self.assertEqual(sf.writes, [])  # no POST, no PATCH, no DELETE
+        self.assertIn(f"ERROR attachment {FOREIGN['Id']} named {NAME} is not ours", out)
+        self.assertIn(f"(INV/2026/00478 on {OPP_A})", out)
+        self.assertIn("FAILED INV/2026/00478", out)
+
+    def test_foreign_file_is_refused_even_when_refreshing(self):
+        sf = FakeOrgSF([dict(FOREIGN)])
+        odoo, failed, out = self.run_sync(self.sent_current(), sf, refresh=True, opportunity=OPP_A)
+        self.assertEqual(failed, 1)
+        self.assertEqual(sf.writes, [])
+        self.assertIn("is not ours", out)
+
+    def test_first_upload_records_the_attachment_id_we_were_given(self):
+        sf = FakeOrgSF([])
+        odoo, failed, _ = self.run_sync(move(500, "INV/2026/00478"), sf)
+        self.assertEqual(failed, 0)
+        recorded = json.loads(odoo.tables["account.move"][0]["sf_pdf_attachment_ids"])
+        self.assertEqual(recorded, {OPP_A: "00P000000000001"})
+
+    def test_recorded_file_missing_on_salesforce_is_reattached_and_logged(self):
+        # Our file was deleted in Salesforce: it is attached again under a new Id, and that Id is recorded.
+        sf = FakeOrgSF([])
+        odoo, failed, out = self.run_sync(self.sent_current(ids=OURS), sf)
+        self.assertEqual(failed, 0)
+        self.assertEqual(len(sf.sent("POST")), 1)
+        self.assertIn(f"re-attach {NAME} on {OPP_A} (missing on Salesforce)", out)
+        self.assertIn("re-attached 1", out)
+        self.assertEqual(json.loads(odoo.tables["account.move"][0]["sf_pdf_attachment_ids"]),
+                         {OPP_A: "00P000000000001"})
+
+    def test_recorded_file_gone_but_a_foreign_file_with_the_name_is_refused(self):
+        sf = FakeOrgSF([dict(FOREIGN)])  # ours (00Pa) is gone; someone else's file has the name
+        odoo, failed, out = self.run_sync(self.sent_current(ids=OURS), sf)
+        self.assertEqual(failed, 1)
+        self.assertEqual(sf.writes, [])
+        self.assertIn("is not ours", out)
+
+    def test_unchanged_only_when_our_recorded_file_is_on_the_opportunity(self):
+        # Sent with the current settings, but the recorded file is not there: not "unchanged", and not rendered as
+        # unchanged. It is attached again.
+        sf = FakeOrgSF([])
+        odoo, _, out = self.run_sync(self.sent_current(ids=OURS), sf)
+        self.assertNotIn("unchanged INV", out)
+        self.assertEqual(len(sf.sent("POST")), 1)
+
+    def test_locked_by_sent_to_the_customer_is_never_replaced(self):
+        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale", ids=OURS, is_move_sent=True)
+        sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}])
+        odoo, failed, out = self.run_sync(m, sf)
+        self.assertEqual(failed, 0)
+        self.assertEqual(sf.writes, [])
+        self.assertEqual(odoo.renders, [])  # nothing to do: not rendered
+        self.assertIn(f"locked {NAME} on {OPP_A} (sent to the customer): not replaced", out)
+
+    def test_locked_by_any_payment_state_other_than_not_paid_is_never_replaced(self):
+        for state in ("partial", "in_payment", "paid", "reversed"):
+            with self.subTest(state=state):
+                m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale", ids=OURS,
+                         payment_state=state)
+                sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}])
+                _, _, out = self.run_sync(m, sf)
+                self.assertEqual(sf.writes, [], state)
+                self.assertIn(f"payment state {state}", out)
+
+    def test_not_paid_and_not_sent_is_not_locked(self):
+        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale", ids=OURS, payment_state="not_paid")
+        sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}])
+        _, _, out = self.run_sync(m, sf)
+        self.assertEqual(len(sf.sent("PATCH")), 1)
+        self.assertNotIn("locked INV", out)
+
+    def test_locked_and_missing_is_reattached_only_with_the_content_that_was_sent(self):
+        same = move(500, "INV/2026/00478", write_date=OLD, sent_at=NEW, checksum=hashlib.sha256(PDF).hexdigest(),
+                    ids=OURS, is_move_sent=True)
+        sf = FakeOrgSF([])
+        _, failed, out = self.run_sync(same, sf)
+        self.assertEqual(failed, 0)
+        self.assertEqual(len(sf.sent("POST")), 1)
+        self.assertIn(f"re-attach {NAME} on {OPP_A} (missing on Salesforce)", out)
+
+        changed = move(500, "INV/2026/00478", write_date=OLD, sent_at=NEW, checksum="a-different-pdf", ids=OURS,
+                       is_move_sent=True)
+        sf = FakeOrgSF([])
+        _, failed, out = self.run_sync(changed, sf)
+        self.assertEqual(failed, 0)
+        self.assertEqual(sf.writes, [])
+        self.assertIn("missing on Salesforce and changed since it was sent: not re-attached", out)
+
+    def test_refresh_does_not_bypass_the_lock(self):
+        m = self.sent_current(ids=OURS, payment_state="partial")
+        sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}])
+        odoo, failed, out = self.run_sync(m, sf, refresh=True, opportunity=OPP_A)
+        self.assertEqual(sf.writes, [])
+        self.assertEqual(odoo.renders, [])
+        self.assertIn("locked", out)
+
+    def test_refresh_replaces_our_own_unlocked_file(self):
+        sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": len(PDF)}])
+        odoo, failed, out = self.run_sync(self.sent_current(ids=OURS), sf, refresh=True, opportunity=OPP_A)
+        self.assertEqual(failed, 0)
+        self.assertEqual(len(sf.sent("PATCH")), 1)
+        self.assertEqual(sf.sent("POST"), [])
+
+    def test_dry_run_writes_nothing_and_reports_the_error_and_the_lock(self):
+        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale", ids=OURS,
+                 payment_state="partial")
+        sf = FakeOrgSF([dict(FOREIGN)])
+        odoo, failed, out = self.run_sync(m, sf, dry_run=True)
+        self.assertEqual(sf.writes, [])
+        self.assertEqual(odoo.tables["account.move"][0]["sf_pdf_sent_at"], OLD)  # not recorded
+        self.assertIn("is not ours", out)
+
+    def test_dry_run_reports_a_reattach_without_doing_it(self):
+        sf = FakeOrgSF([])
+        odoo, _, out = self.run_sync(self.sent_current(ids=OURS), sf, dry_run=True)
+        self.assertEqual(sf.writes, [])
+        self.assertIn(f"[dry-run] would re-attach {NAME} on {OPP_A} (missing on Salesforce)", out)
+
+    def test_recorded_id_is_kept_when_a_second_file_with_the_name_appears(self):
+        # Ours is still there; someone else added a same-name file. Ours is replaced; theirs is not touched.
+        sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}, dict(FOREIGN)])
+        odoo, failed, out = self.run_sync(self.sent_current(ids=OURS), sf, refresh=True, opportunity=OPP_A)
+        self.assertEqual(len(sf.sent("PATCH")), 1)
+        self.assertEqual(sf.sent("PATCH")[0][1], "/services/data/v68.0/sobjects/Attachment/00Pa")
+        self.assertFalse([w for w in sf.writes if FOREIGN["Id"] in w[1]])
+
+
+class RefundDefaultTests(unittest.TestCase):
+    def test_credit_notes_are_off_by_default_in_config_and_the_example_file(self):
+        root = Path(__file__).resolve().parent
+        self.assertIn('"SF_INVOICE_PDF_REFUNDS", "false"', (root / "config.py").read_text(encoding="utf-8"))
+        self.assertIn("SF_INVOICE_PDF_REFUNDS=false", (root / ".env.example").read_text(encoding="utf-8"))
+
+
+def _load_account_move():
+    """The sf_connector model file, loaded against a stand-in for odoo (as the other model tests do)."""
+    from connector.test_invoice_print_and_lines import _odoo_standin
+    model = Path(__file__).resolve().parent.parent / "odoo_addons" / "sf_connector" / "models" / "account_move.py"
+    with mock.patch.dict(sys.modules, _odoo_standin()):
+        spec = importlib.util.spec_from_file_location("account_move_checksum_test", model)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module
+
+
+class NormalisedChecksumTests(unittest.TestCase):
+    """The checksum ignores the render time (wkhtmltopdf writes /CreationDate to the second) and nothing else."""
+
+    def setUp(self):
+        self.checksum = _load_account_move().normalised_checksum
+
+    def pdf(self, when, body=b"invoice body"):
+        return b"%PDF-1.4\n<< /CreationDate (D:" + when + b"Z) /Producer (wkhtmltopdf) >>\n" + body + b"\n%%EOF"
+
+    def test_two_renders_of_the_same_content_have_the_same_checksum(self):
+        a = self.pdf(b"20261208232649")
+        b = self.pdf(b"20261208232650")
+        self.assertNotEqual(hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest())  # the raw bytes differ
+        self.assertEqual(self.checksum(a), self.checksum(b))
+
+    def test_different_content_has_a_different_checksum(self):
+        self.assertNotEqual(self.checksum(self.pdf(b"20261208232649")),
+                            self.checksum(self.pdf(b"20261208232649", body=b"invoice body, amount changed")))
+
+    def test_the_blanked_date_has_the_same_length(self):
+        # The stand-in date has the same number of digits, so the file size (BodyLength) is unaffected.
+        module = _load_account_move()
+        a = self.pdf(b"20261208232649")
+        self.assertEqual(len(module._CREATION_DATE.sub(rb"\g<1>" + module._FIXED_CREATION_DATE, a)), len(a))
 
 
 if __name__ == "__main__":

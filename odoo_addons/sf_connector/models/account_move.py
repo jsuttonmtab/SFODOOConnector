@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import base64
 import hashlib
+import re
 from datetime import timedelta
 
 from odoo import fields, models
@@ -21,6 +22,18 @@ def sf_without_standard_reports(reports, moves):
 
 # Company fields that change the printed invoice. A change to any of them makes the connector re-render the invoice
 # (sf_render_keys). Keep this list in step with report/report_invoice.xml.
+# The render time in the PDF's /CreationDate ("D:" + 14 digits). wkhtmltopdf writes it to the second, so two renders of the
+# same invoice differ in those digits. Blanked (to a fixed value of the same length) before the checksum is taken.
+_CREATION_DATE = re.compile(rb"(/CreationDate \(D:)\d{14}")
+_FIXED_CREATION_DATE = rb"19700101000000"
+
+
+def normalised_checksum(pdf):
+    """SHA-256 (hex) of the PDF with its render time blanked: equal for two renders of the same content. The uploaded
+    bytes are not changed."""
+    return hashlib.sha256(_CREATION_DATE.sub(rb"\g<1>" + _FIXED_CREATION_DATE, pdf)).hexdigest()
+
+
 SF_COMPANY_RENDER_FIELDS = (
     'name', 'street', 'street2', 'city', 'zip', 'state_id', 'country_id', 'website',
     'sf_invoice_layout', 'sf_trading_name', 'sf_tax_id', 'sf_header_html', 'sf_notes_html',
@@ -48,6 +61,12 @@ class AccountMove(models.Model):
         string='Salesforce PDF Sent At',
         copy=False,
         help='When the connector last recorded a Salesforce attachment for this invoice (UTC). Set by the connector.',
+    )
+    sf_pdf_attachment_ids = fields.Char(
+        string='Salesforce Attachment Ids',
+        copy=False,
+        help='JSON map {Salesforce opportunity Id: Attachment Id} of the invoice PDFs this connector created. Only these '
+             'files are replaced; a same-name file that is not in the map is left alone. Set by the connector.',
     )
     sf_pdf_render_key = fields.Char(
         string='Salesforce PDF Render Key',
@@ -196,6 +215,6 @@ class AccountMove(models.Model):
                 'name': name,
                 'filename': f"{name.replace('/', '-')}.pdf",
                 'pdf_base64': base64.b64encode(pdf).decode('ascii'),
-                'checksum': hashlib.sha256(pdf).hexdigest(),
+                'checksum': normalised_checksum(pdf),
             })
         return result

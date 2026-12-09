@@ -65,9 +65,9 @@ SF_HOLD_NAME_UPDATES = os.environ.get("SF_HOLD_NAME_UPDATES", "false").strip().l
 SF_DELIVERED_FIELD = os.environ.get("SF_DELIVERED_FIELD", "").strip()
 # Invoice PDFs attached to the Salesforce opportunity (docs/field-mapping.md §5.2). Works without SF_WRITEBACK:
 # it writes only Attachment records.
-# Default false: nothing is attached. Credit notes follow SF_INVOICE_PDF_REFUNDS (default true).
+# Default false: nothing is attached. Credit notes follow SF_INVOICE_PDF_REFUNDS (default false until Finance decides).
 SF_INVOICE_PDF = os.environ.get("SF_INVOICE_PDF", "false").strip().lower() in ("1", "true", "yes")
-SF_INVOICE_PDF_REFUNDS = os.environ.get("SF_INVOICE_PDF_REFUNDS", "true").strip().lower() in ("1", "true", "yes")
+SF_INVOICE_PDF_REFUNDS = os.environ.get("SF_INVOICE_PDF_REFUNDS", "false").strip().lower() in ("1", "true", "yes")
 # Default true: a real run (Odoo or Salesforce writes) is refused unless the connected Salesforce org
 # is a sandbox (Organization.IsSandbox). Set false only when the connector is pointed at production on purpose.
 SF_REQUIRE_SANDBOX = os.environ.get("SF_REQUIRE_SANDBOX", "true").strip().lower() in ("1", "true", "yes")

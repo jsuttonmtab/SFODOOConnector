@@ -270,7 +270,7 @@ Order: upgrade the Odoo module first, then pull the code (same reason as 19.0.1.
    `account.move.sf_invoice_pdf`, and write access to `sf_pdf_checksum` and `sf_pdf_sent_at` on invoices.
 3. `git pull --ff-only`, then `python3 -m connector.check_connections`.
 4. Turn it on in `connector/.env` only after a dry run: `SF_INVOICE_PDF=true` (and `SF_INVOICE_PDF_REFUNDS`, default
-   true). It works with `SF_WRITEBACK=false`: its only Salesforce writes are Attachment records, never an Opportunity,
+   false until Finance decides on credit notes). It works with `SF_WRITEBACK=false`: its only Salesforce writes are Attachment records, never an Opportunity,
    an OpportunityLineItem or an `Odoo_*` field.
 5. The log line `Invoice PDFs (...): attached a, replaced r, unchanged u, failed f` ends the step. `FAILED` lines name
    the invoice, the opportunity and the reason.
@@ -465,6 +465,28 @@ exists only after the upgrade.
 2. Check that a line whose text is the same as its Salesforce description (for example "Halo User Seat - Creator (3 seats)")
    prints once, as plain text, with no brackets or italics. A line with a different description still prints the product
    name, then the description in brackets.
+
+## Upgrade to sf_connector 19.0.1.8.17 (ownership of PDFs, lock after sent or paid, credit notes off)
+
+1. Odoo: Apps → sf_connector → **Upgrade**. New field `sf_pdf_attachment_ids` (empty on every invoice). The render key
+   changes, so sent invoices are rendered again on the next run that sends PDFs. An attachment is replaced only when it
+   is ours and its content differs.
+2. Config: `SF_INVOICE_PDF_REFUNDS` now defaults to **false**. Set it to true only when Finance has decided on credit notes.
+3. **Ownership.** The connector replaces only a Salesforce file whose Id it recorded at upload (per opportunity, in
+   `sf_pdf_attachment_ids`). A file with the same name that it did not create is never touched: the run logs
+   `ERROR attachment <Id> named <name> is not ours …`, counts it as failed, and nothing is deleted. Files uploaded before
+   19.0.1.8.17 have no recorded Id, so they are reported this way. In the sandbox, delete them by hand first (the
+   connector then attaches them again as its own). Production has none.
+4. **Lock.** An invoice is locked once Odoo marks it sent to the customer (`is_move_sent`), or its `payment_state` is
+   anything other than `not_paid` (partial, in payment, paid, reversed, blocked). A locked invoice's file is never
+   replaced. Its output line says `locked … not replaced`. A locked invoice whose file is missing is attached again only
+   when its PDF is the same as the one last sent; otherwise it is reported as `not re-attached`.
+5. `--refresh-pdfs` (with `--opportunity`) still re-renders and replaces our own files, but does not bypass the lock.
+6. Dry run prints the same decisions (`[dry-run] would re-attach …`, `ERROR … not ours`, `locked …`) and writes nothing.
+7. Known gaps: an invoice that is reset to draft and posted again after it was sent stays locked, so its corrected PDF
+   is not uploaded. A change that does not touch the invoice record (for example a customer's address after posting) is
+   still not detected until the invoice is saved. On a partly paid invoice, that correction needs a manual edit in
+   Salesforce.
 
 ## Upgrade to sf_connector 19.0.1.8.16 (pricelist rule, PDF re-render reasons, --refresh-pdfs)
 

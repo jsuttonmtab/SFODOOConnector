@@ -3,22 +3,31 @@
 Each posted customer invoice linked to a synced order is attached to that order's opportunity as a classic
 Attachment named "<invoice number>.pdf" ("/" replaced by "-"), the mechanism and naming Celigo used. An invoice
 that spans two orders is attached to each opportunity once. A credit note (out_refund) follows
-SF_INVOICE_PDF_REFUNDS.
+SF_INVOICE_PDF_REFUNDS (default false).
+
+Ownership (19.0.1.8.17): the connector replaces only a file it created. The Salesforce Attachment Id of each file it
+uploads is recorded on the invoice, per opportunity (sf_pdf_attachment_ids). A same-name file whose Id is not recorded
+is someone else's (a NetSuite or Celigo file): it is left untouched, an ERROR is logged, and it counts as failed. Nothing
+is ever deleted.
+
+Lock (19.0.1.8.17): an invoice is locked once Odoo marks it sent to the customer (is_move_sent) or its payment_state is
+anything other than not_paid. A locked invoice's file is never replaced. A locked invoice whose file is missing is
+re-attached only when its PDF is the same as the one last sent. --refresh-pdfs does not bypass the lock.
 
 Idempotent. An invoice whose PDF was sent since its last change, with the same render key (the sf_connector version,
-the report and the company's invoice settings, see account.move sf_render_keys), is skipped without rendering. A
-template or settings change gives a new key, so invoices already sent are rendered again. A rendered PDF whose
-checksum and size match the attachment already on the opportunity is unchanged. A changed PDF replaces the
-attachment of the same name (PATCH on Attachment.Body); it never adds a second one. The render key is checked before
-anything else, and each render prints its reason (render_reason). refresh (--refresh-pdfs, with --opportunity) renders
-every invoice and replaces its attachment, whatever is stored.
+the report and the company's invoice settings, see account.move sf_render_keys), and whose file is still on every
+opportunity, is skipped without rendering. The render key is checked before anything else, and each render prints its
+reason (render_reason). The checksum is that of the PDF with its render time blanked (pdf_checksum.py), so two renders
+of the same content are equal. refresh (--refresh-pdfs, with --opportunity) renders the invoice and replaces its own file,
+unless the lock applies.
 
 Gate: SF_INVOICE_PDF, plus the sandbox guard (sf_client.check_org). It does not need SF_WRITEBACK. Its only Salesforce
-writes are Attachment records (POST new, PATCH the body of the same name). It never writes an Opportunity, an
-OpportunityLineItem or any Odoo_* field, whatever SF_WRITEBACK is. --dry-run prints what would be attached and writes
+writes are Attachment records (POST new, PATCH the body of our own file). It never writes an Opportunity, an
+OpportunityLineItem or any Odoo_* field, whatever SF_WRITEBACK is. --dry-run prints what would be done and writes
 nothing. Does not raise: the Odoo side is already done.
 """
 import base64
+import json
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -28,7 +37,7 @@ from .sf_client import SalesforceError, check_org
 
 INVOICE_TYPES = ("out_invoice", "out_refund")
 MOVE_FIELDS = ["id", "name", "move_type", "state", "write_date", "sf_pdf_checksum", "sf_pdf_sent_at",
-               "sf_pdf_render_key"]
+               "sf_pdf_render_key", "sf_pdf_attachment_ids", "is_move_sent", "payment_state"]
 ID_BATCH = 500
 OPP_BATCH = 150
 # An invoice changed after it was sent is one whose write_date is later than sf_pdf_sent_at. Recording the send
@@ -62,13 +71,45 @@ def _sent_since_change(move):
     return bool(sent and changed and changed <= sent + SENT_TOLERANCE)
 
 
+def lock_reason(move):
+    """Why this invoice's Salesforce PDF is locked (never replaced, and re-attached only with the same content), or None.
+    Locked once Odoo marks it sent to the customer, or once its payment state is anything other than not_paid."""
+    if move.get("is_move_sent"):
+        return "sent to the customer"
+    payment = move.get("payment_state") or "not_paid"
+    if payment != "not_paid":
+        return f"payment state {payment}"
+    return None
+
+
+def attachment_map(move):
+    """{opportunity Id: Attachment Id} of the files this connector created. An unreadable value counts as empty, so
+    nothing is taken as ours by mistake."""
+    try:
+        data = json.loads(move.get("sf_pdf_attachment_ids") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def opportunity_state(rows, recorded_id):
+    """What is on one opportunity under this invoice's name. ("present", row): the file we recorded is there.
+    ("foreign", row): a same-name file exists, but it is not ours. ("missing", None): there is no such file."""
+    for row in rows:
+        if recorded_id and row["Id"] == recorded_id:
+            return "present", row
+    if rows:
+        return "foreign", rows[0]
+    return "missing", None
+
+
 def render_reason(move, key, on_every_opportunity, refresh=False):
     """Why the PDF is rendered (and sent) again, or None when it was sent with these settings and is unchanged.
 
     The render key is checked first: it covers the installed sf_connector version, the report and the company's invoice
     settings, so a change to any of them renders every invoice again, whatever the invoice's own dates say. Then the
-    send must be recorded after the invoice last changed, and the attachment must be on every opportunity. refresh
-    always renders."""
+    send must be recorded after the invoice last changed, and our file must be on every opportunity (on_every_opportunity
+    is True only when each recorded file is there). refresh always renders."""
     if refresh:
         return "re-render requested (--refresh-pdfs)"
     if not key:
@@ -139,8 +180,8 @@ def write_invoice_pdfs(sf, odoo, dry_run, opportunity=None, refresh=False):
     """Attach the posted customer invoices of synced orders to their opportunities. Prints one line per
     invoice and opportunity and a summary. Returns the number of records that failed (0 if the step was off).
 
-    refresh: render every invoice again and replace its attachment, even when the stored send looks current. Only
-    for one opportunity (the caller checks; this refuses the rest too)."""
+    refresh: render the invoices again and replace our own files, even when the stored send looks current. Only for one
+    opportunity (the caller checks; this refuses the rest too). The lock still applies."""
     if not config.SF_INVOICE_PDF:
         print("Invoice PDFs off (SF_INVOICE_PDF is not true): nothing attached")
         return 0
@@ -163,66 +204,108 @@ def write_invoice_pdfs(sf, odoo, dry_run, opportunity=None, refresh=False):
         move, opps = targets[move_id]["move"], sorted(targets[move_id]["opps"])
         name = attachment_name(move["name"])
         key = keys.get(str(move_id))
-        on_every = all(attachments.get((opp, name)) for opp in opps)
-        reason = render_reason(move, key, on_every, refresh)
+        ours = attachment_map(move)
+        states = {opp: opportunity_state(attachments.get((opp, name), []), ours.get(opp)) for opp in opps}
+        lock = lock_reason(move)
+
+        reason = render_reason(move, key, all(s == "present" for s, _ in states.values()), refresh)
         if reason is None:
             counts["unchanged"] += len(opps)
             for opp in opps:
                 print(f"unchanged {name} on {opp} (sent with the current settings since the invoice last changed)")
             continue
+
+        # A same-name file that is not ours is never touched.
+        for opp in opps:
+            state, row = states[opp]
+            if state == "foreign":
+                counts["failed"] += 1
+                message = (f"ERROR attachment {row['Id']} named {name} is not ours (no recorded Id for this opportunity); "
+                           f"left untouched")
+                failed.append((opp, move["name"], message))
+                print(f"{message} ({move['name']} on {opp})")
+
+        # Locked: our file on the opportunity is left as it is.
+        for opp in opps:
+            if lock and states[opp][0] == "present":
+                counts["locked"] += 1
+                print(f"locked {name} on {opp} ({lock}): not replaced")
+        needs = [opp for opp in opps if states[opp][0] != "foreign" and not (lock and states[opp][0] == "present")]
+        if not needs:
+            continue
+
         print(f"render {name}: {reason}")
         try:
             rendered = odoo.call("account.move", "sf_invoice_pdf", ids=[move_id])[0]
         except OdooError as err:
-            for opp in opps:
+            for opp in needs:
                 counts["failed"] += 1
                 failed.append((opp, move["name"], f"could not render the invoice PDF: {err}"))
             continue
         body, checksum = rendered["pdf_base64"], rendered["checksum"]
         size = len(base64.b64decode(body))
+        new_ids = dict(ours)
         move_ok = True
-        for opp in opps:
-            rows = attachments.get((opp, name), [])
-            if not rows:
-                action = "attach"
-            elif not refresh and move.get("sf_pdf_checksum") == checksum and rows[0]["BodyLength"] == size:
-                action = "unchanged"
-            else:
+        blocked = False
+        for opp in needs:
+            state, row = states[opp]
+            if state == "present":
+                if not refresh and move.get("sf_pdf_checksum") == checksum and row["BodyLength"] == size:
+                    counts["unchanged"] += 1
+                    print(f"unchanged {name} on {opp}")
+                    continue
                 action = "replace"
-            if action == "unchanged":
-                counts["unchanged"] += 1
-                print(f"unchanged {name} on {opp}")
-                continue
-            if len(rows) > 1:
-                print(f"WARNING {name} is on {opp} {len(rows)} times: the first is replaced, the others are left")
-            print(f"{prefix}{'attach' if action == 'attach' else 'replace'} {name} on {opp} ({size} bytes)")
+            elif lock:
+                # Locked and missing: re-attach only the content that was sent; a changed PDF is not sent.
+                if move.get("sf_pdf_checksum") != checksum:
+                    counts["locked"] += 1
+                    blocked = True
+                    print(f"locked {name} on {opp} ({lock}): missing on Salesforce and changed since it was sent: "
+                          f"not re-attached")
+                    continue
+                action = "reattach"
+            else:
+                action = "reattach" if ours.get(opp) else "attach"
+
+            verb = {"replace": "replace", "reattach": "re-attach", "attach": "attach"}[action]
+            detail = {"replace": "", "reattach": " (missing on Salesforce)", "attach": " (new)"}[action]
+            print(f"{prefix}{verb} {name} on {opp}{detail} ({size} bytes)")
             if dry_run:
-                counts["attached" if action == "attach" else "replaced"] += 1
+                counts[{"replace": "replaced", "reattach": "reattached", "attach": "attached"}[action]] += 1
                 continue
             try:
-                if action == "attach":
-                    sf.request("POST", f"/services/data/v{sf.api_version}/sobjects/Attachment",
-                               {"ParentId": opp, "Name": name, "Body": body})
-                    counts["attached"] += 1
-                else:
-                    sf.request("PATCH", f"/services/data/v{sf.api_version}/sobjects/Attachment/{rows[0]['Id']}",
+                if action == "replace":
+                    sf.request("PATCH", f"/services/data/v{sf.api_version}/sobjects/Attachment/{row['Id']}",
                                {"Body": body})
                     counts["replaced"] += 1
+                else:
+                    created = sf.request("POST", f"/services/data/v{sf.api_version}/sobjects/Attachment",
+                                         {"ParentId": opp, "Name": name, "Body": body})
+                    new_ids[opp] = created["id"]  # our file from now on
+                    counts["reattached" if action == "reattach" else "attached"] += 1
             except SalesforceError as err:
                 move_ok = False
                 counts["failed"] += 1
                 failed.append((opp, move["name"], f"Salesforce: {err}"))
-        if not dry_run and move_ok:  # record the send, so the next run can skip this invoice without rendering
+
+        if dry_run:
+            continue
+        vals = {}
+        if new_ids != ours:
+            vals["sf_pdf_attachment_ids"] = json.dumps(new_ids, sort_keys=True)
+        if move_ok and not blocked:  # record the send, so the next run can skip this invoice without rendering
+            vals.update({"sf_pdf_checksum": checksum, "sf_pdf_sent_at": _now(), "sf_pdf_render_key": key or ""})
+        if vals:
             try:
-                odoo.write("account.move", [move_id], {"sf_pdf_checksum": checksum, "sf_pdf_sent_at": _now(),
-                                                       "sf_pdf_render_key": key or ""})
+                odoo.write("account.move", [move_id], vals)
             except OdooError as err:
                 failed.append(("-", move["name"], f"could not record the send on the invoice: {err}"))
                 counts["failed"] += 1
 
     mode = "dry run, nothing written" if dry_run else "written to Salesforce"
-    print(f"\nInvoice PDFs ({mode}): attached {counts['attached']}, replaced {counts['replaced']}, "
-          f"unchanged {counts['unchanged']}, failed {counts['failed']}")
+    print(f"\nInvoice PDFs ({mode}): attached {counts['attached']}, re-attached {counts['reattached']}, "
+          f"replaced {counts['replaced']}, unchanged {counts['unchanged']}, locked {counts['locked']}, "
+          f"failed {counts['failed']}")
     for opp, invoice, message in failed:
         print(f"  FAILED {invoice} on {opp}: {message}")
     return counts["failed"]

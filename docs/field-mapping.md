@@ -490,7 +490,15 @@ not allowed in filenames (e.g. `/`).
   synced order is attached to that order's opportunity as `<invoice number>.pdf`, "/" replaced by "-". An invoice
   on two orders is attached once to each opportunity.
 - The PDF is the standard customer invoice report, rendered by `account.move.sf_invoice_pdf` (JSON-2). Its SHA-256
-  is stored on the invoice (`sf_pdf_checksum`), with `sf_pdf_sent_at`.
+  is stored on the invoice (`sf_pdf_checksum`), with `sf_pdf_sent_at`. From 19.0.1.8.17 the checksum is taken with the
+  PDF's render time blanked (`/CreationDate`), because wkhtmltopdf writes that to the second; two renders of the same
+  content therefore match.
+- Ownership (19.0.1.8.17): the Salesforce Attachment Id of each file the connector creates is recorded per opportunity
+  (`sf_pdf_attachment_ids`, JSON). Only a recorded file is replaced. A same-name file that is not recorded is left
+  untouched, logged as an ERROR, and counted as failed. Nothing is deleted.
+- Lock (19.0.1.8.17): locked once the invoice is sent to the customer (`is_move_sent`) or its `payment_state` is not
+  `not_paid`. A locked invoice's file is never replaced; a missing one is attached again only with the content last sent.
+  `--refresh-pdfs` does not bypass the lock.
 - Unchanged: skipped without rendering when the PDF was sent after the invoice last changed (`write_date` no later than
   `sf_pdf_sent_at`, 60 s allowance for the connector's own write). Otherwise rendered and compared with the attachment
   (name, size and checksum). Changed (reset and re-posted): the attachment of the same name is replaced (PATCH on
@@ -508,7 +516,9 @@ replicated for now.
 
 Installed in **v19.0.1.8.0** (`odoo_addons/sf_connector`; v19.0.1.6.0 and v19.0.1.7.0 before this change):
 
-- `account.move`: `sf_pdf_checksum`, `sf_pdf_sent_at` (v19.0.1.7.0; invoice PDF attached to Salesforce, §5.2)
+- `account.move`: `sf_pdf_checksum`, `sf_pdf_sent_at` (v19.0.1.7.0; invoice PDF attached to Salesforce, §5.2);
+  `sf_pdf_attachment_ids` (19.0.1.8.17; the Attachment Ids the connector created, per opportunity); read for the lock:
+  `is_move_sent`, `payment_state`
 - `account.move.line`: `sf_combined_description`, `sf_information_only` (v19.0.1.8.0; copied from the sale line)
 - `res.company`: invoice layout and per-company text (v19.0.1.8.0; see §5.3)
 - `res.partner`: `sf_account_id`, `sf_legal_entity_name`, `sf_billing_distribution_method`, `sf_default_billing_entity_id`, `sf_parent_account_id` (readonly; SF ParentId, not `parent_id`, see §1), `sf_vat_rejected` (readonly; SF VAT that Odoo rejected, see §1 VAT handling)
@@ -593,6 +603,7 @@ sf data query --query "SELECT ContentDocument.Title, ContentDocument.FileExtensi
 | 2026-10-28 | Source Document shown as "Sales Order Name" in the order views (label only, field not renamed) | Finance |
 | 2026-11-17 | Information-only lines stay on the order and are invoiced at 0, but are not printed on the invoice or the quotation/sales order PDF. They still create deliverables | Finance and Salesforce admin (test session) |
 | 2026-11-23 | Order pricelist: the billing company's own pricelist in the currency, else a shared one (no company, e.g. "Default (USD)"). Another company's is never used; none is created. An existing order keeps its current pricelist when it is its company's or shared; only another company's stops the order | Finance and Salesforce admin (sandbox test) |
+| 2026-12-08 | Invoice PDFs (19.0.1.8.17): the connector replaces only Salesforce files whose Attachment Id it recorded at upload; a same-name file that is not ours is left untouched, logged as an ERROR, and counted as failed. Invoices sent to the customer (`is_move_sent`) or with a payment state other than `not_paid` are locked: never replaced; a missing file is re-attached only with the content last sent. `--refresh-pdfs` does not bypass the lock. The PDF checksum ignores the render time. `SF_INVOICE_PDF_REFUNDS` defaults to false until Finance decides on credit notes | Finance |
 | 2026-11-23 | Invoice PDFs: an invoice is skipped only when its send was recorded with the current render key (module version, report, company invoice settings) and after its last change. Otherwise it is rendered and sent again, and the reason is printed. `sync_orders --opportunity <SF_ID> --refresh-pdfs` re-renders and replaces that opportunity's invoice PDFs whatever is stored | Finance |
 | 2026-11-17 | The Salesforce description (Combined_Product_Description__c) is its own field, sf_combined_description. The line name is the product name only, so the product appears once; the description is printed after it | Finance and Salesforce admin (test session) |
 | 2026-11-23 | Invoice lines: the Salesforce description (when it differs from the line text) prints on a second line under the product name, in italics, same size, no brackets. Amounts stay on the first line; rows still never split across pages | Finance |
