@@ -477,8 +477,9 @@ exists only after the upgrade.
    `ERROR attachment <Id> named <name> is not ours …`, counts it as failed, and nothing is deleted. Files uploaded before
    19.0.1.8.17 have no recorded Id, so they are reported this way. In the sandbox, delete them by hand first (the
    connector then attaches them again as its own). Production has none.
-4. **Lock.** An invoice is locked once Odoo marks it sent to the customer (`is_move_sent`), or its `payment_state` is
-   anything other than `not_paid` (partial, in payment, paid, reversed, blocked). A locked invoice's file is never
+4. **Lock.** An invoice is locked once Odoo has saved a PDF from a Send (`invoice_pdf_report_id`: an emailed or a manual
+   send, from the Send wizard). Print does not lock it, and neither does the connector's own upload. Or its
+   `payment_state` is anything other than `not_paid` (partial, in payment, paid, reversed, blocked). A locked invoice's file is never
    replaced. Its output line says `locked … not replaced`. A locked invoice whose file is missing is attached again only
    when its PDF is the same as the one last sent; otherwise it is reported as `not re-attached`.
 5. `--refresh-pdfs` (with `--opportunity`) still re-renders and replaces our own files, but does not bypass the lock.

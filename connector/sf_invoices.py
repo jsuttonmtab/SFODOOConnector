@@ -10,8 +10,9 @@ uploads is recorded on the invoice, per opportunity (sf_pdf_attachment_ids). A s
 is someone else's (a NetSuite or Celigo file): it is left untouched, an ERROR is logged, and it counts as failed. Nothing
 is ever deleted.
 
-Lock (19.0.1.8.17): an invoice is locked once Odoo marks it sent to the customer (is_move_sent) or its payment_state is
-anything other than not_paid. A locked invoice's file is never replaced. A locked invoice whose file is missing is
+Lock (19.0.1.8.17): an invoice is locked once Odoo has saved a PDF from a Send (invoice_pdf_report_id, set only by the
+send pipeline, whether the send was an email or manual; Print does not set it, nor does this connector) or its
+payment_state is anything other than not_paid. A locked invoice's file is never replaced. A locked invoice whose file is missing is
 re-attached only when its PDF is the same as the one last sent. --refresh-pdfs does not bypass the lock.
 
 Idempotent. An invoice whose PDF was sent since its last change, with the same render key (the sf_connector version,
@@ -37,7 +38,7 @@ from .sf_client import SalesforceError, check_org
 
 INVOICE_TYPES = ("out_invoice", "out_refund")
 MOVE_FIELDS = ["id", "name", "move_type", "state", "write_date", "sf_pdf_checksum", "sf_pdf_sent_at",
-               "sf_pdf_render_key", "sf_pdf_attachment_ids", "is_move_sent", "payment_state"]
+               "sf_pdf_render_key", "sf_pdf_attachment_ids", "invoice_pdf_report_id", "payment_state"]
 ID_BATCH = 500
 OPP_BATCH = 150
 # An invoice changed after it was sent is one whose write_date is later than sf_pdf_sent_at. Recording the send
@@ -73,9 +74,10 @@ def _sent_since_change(move):
 
 def lock_reason(move):
     """Why this invoice's Salesforce PDF is locked (never replaced, and re-attached only with the same content), or None.
-    Locked once Odoo marks it sent to the customer, or once its payment state is anything other than not_paid."""
-    if move.get("is_move_sent"):
-        return "sent to the customer"
+    Locked once Odoo has saved a PDF from a Send (invoice_pdf_report_id: an email or a manual send; not Print, and not this
+    connector's upload), or once its payment state is anything other than not_paid."""
+    if move.get("invoice_pdf_report_id"):
+        return "sent (Odoo saved a PDF from a Send)"
     payment = move.get("payment_state") or "not_paid"
     if payment != "not_paid":
         return f"payment state {payment}"

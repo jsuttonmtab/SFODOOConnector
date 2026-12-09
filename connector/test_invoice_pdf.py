@@ -114,12 +114,14 @@ def tables(moves, sale_orders, lines=None, inv_lines=None):
 
 
 def move(move_id, name, write_date=NEW, sent_at=None, checksum=None, move_type="out_invoice", render_key=RENDER_KEY,
-         ids=None, is_move_sent=False, payment_state="not_paid"):
-    """ids: {opportunity Id: Attachment Id} of the files this connector created (sf_pdf_attachment_ids)."""
+         ids=None, saved_pdf=False, payment_state="not_paid"):
+    """ids: {opportunity Id: Attachment Id} of the files this connector created (sf_pdf_attachment_ids).
+    saved_pdf: Odoo saved a PDF from a Send (invoice_pdf_report_id). Print and our own upload never set it."""
     return {"id": move_id, "name": name, "move_type": move_type, "state": "posted", "write_date": write_date,
             "sf_pdf_checksum": checksum, "sf_pdf_sent_at": sent_at, "sf_pdf_render_key": render_key,
             "sf_pdf_attachment_ids": json.dumps(ids) if ids else None,
-            "is_move_sent": is_move_sent, "payment_state": payment_state}
+            "invoice_pdf_report_id": [900, "saved send PDF"] if saved_pdf else False,
+            "payment_state": payment_state}
 
 
 OURS = {OPP_A: "00Pa"}  # the recorded Id of our file on OPP_A (matches the attachment fixtures below)
@@ -498,13 +500,13 @@ class OwnershipAndLockTests(unittest.TestCase):
         self.assertEqual(len(sf.sent("POST")), 1)
 
     def test_locked_by_sent_to_the_customer_is_never_replaced(self):
-        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale", ids=OURS, is_move_sent=True)
+        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale", ids=OURS, saved_pdf=True)
         sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}])
         odoo, failed, out = self.run_sync(m, sf)
         self.assertEqual(failed, 0)
         self.assertEqual(sf.writes, [])
         self.assertEqual(odoo.renders, [])  # nothing to do: not rendered
-        self.assertIn(f"locked {NAME} on {OPP_A} (sent to the customer): not replaced", out)
+        self.assertIn(f"locked {NAME} on {OPP_A} (sent (Odoo saved a PDF from a Send)): not replaced", out)
 
     def test_locked_by_any_payment_state_other_than_not_paid_is_never_replaced(self):
         for state in ("partial", "in_payment", "paid", "reversed"):
@@ -523,9 +525,34 @@ class OwnershipAndLockTests(unittest.TestCase):
         self.assertEqual(len(sf.sent("PATCH")), 1)
         self.assertNotIn("locked INV", out)
 
+    def test_print_and_our_upload_do_not_lock_but_a_saved_send_pdf_does(self):
+        # Print writes nothing on the invoice, and our upload writes only sf_pdf_*: neither sets invoice_pdf_report_id.
+        from connector.sf_invoices import lock_reason
+        after_our_upload = move(500, "INV/2026/00478", write_date=OLD, sent_at=NEW,
+                                checksum=hashlib.sha256(PDF).hexdigest(), ids=OURS)
+        self.assertIsNone(lock_reason(after_our_upload))
+        self.assertIsNone(lock_reason(move(500, "INV/2026/00478")))  # printed or never sent: not locked
+        sent_by_email = move(500, "INV/2026/00478", saved_pdf=True)
+        self.assertEqual(lock_reason(sent_by_email), "sent (Odoo saved a PDF from a Send)")
+
+        # After our own upload, a changed PDF is still replaced (not locked).
+        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale", ids=OURS)
+        sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}])
+        _, failed, _ = self.run_sync(m, sf)
+        self.assertEqual(failed, 0)
+        self.assertEqual(len(sf.sent("PATCH")), 1)
+
+    def test_a_saved_send_pdf_locks_even_with_no_payment(self):
+        m = move(500, "INV/2026/00478", write_date=NEW, sent_at=OLD, checksum="stale", ids=OURS, saved_pdf=True,
+                 payment_state="not_paid")
+        sf = FakeOrgSF([{"Id": "00Pa", "ParentId": OPP_A, "Name": NAME, "BodyLength": 5}])
+        _, _, out = self.run_sync(m, sf)
+        self.assertEqual(sf.writes, [])
+        self.assertIn("not replaced", out)
+
     def test_locked_and_missing_is_reattached_only_with_the_content_that_was_sent(self):
         same = move(500, "INV/2026/00478", write_date=OLD, sent_at=NEW, checksum=hashlib.sha256(PDF).hexdigest(),
-                    ids=OURS, is_move_sent=True)
+                    ids=OURS, saved_pdf=True)
         sf = FakeOrgSF([])
         _, failed, out = self.run_sync(same, sf)
         self.assertEqual(failed, 0)
@@ -533,7 +560,7 @@ class OwnershipAndLockTests(unittest.TestCase):
         self.assertIn(f"re-attach {NAME} on {OPP_A} (missing on Salesforce)", out)
 
         changed = move(500, "INV/2026/00478", write_date=OLD, sent_at=NEW, checksum="a-different-pdf", ids=OURS,
-                       is_move_sent=True)
+                       saved_pdf=True)
         sf = FakeOrgSF([])
         _, failed, out = self.run_sync(changed, sf)
         self.assertEqual(failed, 0)
