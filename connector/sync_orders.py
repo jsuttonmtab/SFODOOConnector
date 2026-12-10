@@ -220,7 +220,6 @@ class OrderSync(AccountSync):
         vals = {
             "origin": text(opp.get("Name")),
             "client_order_ref": text(opp.get("PO_Number__c")),
-            "note": comment_html(opp.get("Additional_information_to_invoice__c")),
             "sf_award_won_date": text(opp.get("Date_Award_Won_Date__c")),
             "sf_term_start_date": text(opp.get("Term_Start_Date__c")),
             "sf_opportunity_type": self.opp_type(opp),
@@ -235,6 +234,12 @@ class OrderSync(AccountSync):
             "payment_term_id": self.opp_terms(opp, problems),
             "user_id": self.opp_user(opp),
         }
+        # The invoice narration comes from the order's note when the invoice is created (Odoo copies it). An empty
+        # Salesforce value does not write the note: that would clear a note Finance wrote on the order, or the company's
+        # default terms. A value from Salesforce replaces the note on each run (Salesforce is the source).
+        note = comment_html(opp.get("Additional_information_to_invoice__c"))
+        if note:
+            vals["note"] = note
         code = text(opp.get("CurrencyIsoCode"))
         company_id = vals.get("company_id") or None
         if not code:

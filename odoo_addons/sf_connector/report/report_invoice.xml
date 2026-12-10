@@ -263,6 +263,11 @@
 
                 <!-- LLC: legal payment paragraph, then Notes. G.A.M.M.A: Notes, then Payment instructions. -->
                 <div t-if="not gamma and c.sf_legal_html" style="margin-top: 12px;" t-field="c.sf_legal_html"/>
+                <!-- Invoice narration: the Salesforce "Additional Information" (sale order note), or Finance's own text. Both layouts. -->
+                <div t-if="o.narration" class="sf-keep" style="margin-top: 12px;">
+                    <div style="color: #1f5f99; font-weight: bold;">Additional information</div>
+                    <div t-field="o.narration"/>
+                </div>
                 <div t-if="c.sf_notes_html" class="sf-keep" style="margin-top: 12px;">
                     <div style="color: #1f5f99; font-weight: bold;">Notes</div>
                     <div t-field="c.sf_notes_html"/>

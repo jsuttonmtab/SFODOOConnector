@@ -25,6 +25,39 @@ TABLES = {
 OPP_ROW = {"Id": OPP, "Name": "Acme renewal", "CurrencyIsoCode": "GBP"}
 
 
+class OrderNoteTests(unittest.TestCase):
+    """19.0.1.8.20: Salesforce "Additional Information" is the order's note (it becomes the invoice narration when the
+    invoice is created). An empty value does not write the note, so it never clears a note Finance wrote or the company's
+    default terms."""
+
+    def setUp(self):
+        self.odoo = FakeOdoo(TABLES)
+        self.sync = make_order_sync(self.odoo, dry_run=False)
+        self.sync.load_reference()
+
+    def vals(self, additional_info):
+        opp = dict(OPP_ROW, StageName="07", Additional_information_to_invoice__c=additional_info)
+        vals, _ = self.sync.order_vals(opp, 7)
+        return vals
+
+    def test_a_value_from_salesforce_is_the_order_note_as_html(self):
+        self.assertEqual(self.vals("Reissue Test")["note"], "Reissue Test")
+
+    def test_several_lines_are_kept_and_escaped(self):
+        self.assertEqual(self.vals("PO <42>\nSecond line")["note"], "PO &lt;42&gt;<br/>Second line")
+
+    def test_an_empty_value_does_not_write_the_note(self):
+        self.assertNotIn("note", self.vals(None))
+        self.assertNotIn("note", self.vals("   "))
+
+    def test_an_empty_value_cannot_clear_a_finance_note_on_update(self):
+        from connector.sync_accounts import diff
+        from connector.sync_orders import ORDER_M2O
+        finance_note = "<p>Finance wrote this</p>"
+        changes = diff({"note": finance_note}, self.vals(None), ORDER_M2O)
+        self.assertEqual([c for c in changes if c[0] == "note"], [])
+
+
 class OrderPricelistTests(unittest.TestCase):
     def setUp(self):
         self.odoo = FakeOdoo(TABLES)

@@ -210,6 +210,41 @@ class CharsetFontAndLayoutRulesTests(unittest.TestCase):
         self.assertIn(".sf-inv tr { page-break-inside: avoid; }", self.text)
 
 
+class InvoiceNarrationTests(unittest.TestCase):
+    """19.0.1.8.20: the invoice narration (Salesforce "Additional Information", or Finance's own text) prints under
+    "Additional information", only when it is set, in the Notes style, before the company Notes, in both layouts."""
+
+    def setUp(self):
+        self.text = TEMPLATE.read_text(encoding="utf-8")
+        self.root = ET.parse(TEMPLATE).getroot()
+
+    def block(self):
+        for element in self.root.iter("div"):
+            if element.get("t-if") == "o.narration":
+                return element
+        self.fail("no block that prints o.narration")
+
+    def test_printed_only_when_the_narration_is_set(self):
+        self.assertEqual(self.block().get("t-if"), "o.narration")
+
+    def test_heading_and_value_use_the_notes_style(self):
+        block = self.block()
+        heading, value = list(block)
+        self.assertEqual(heading.text, "Additional information")
+        self.assertEqual(heading.get("style"), "color: #1f5f99; font-weight: bold;")
+        self.assertEqual(value.get("t-field"), "o.narration")  # HTML, sanitised by Odoo as Notes is
+        self.assertEqual(block.get("class"), "sf-keep")
+
+    def test_printed_before_the_company_notes_for_both_layouts(self):
+        self.assertLess(self.text.index('t-if="o.narration"'), self.text.index('t-if="c.sf_notes_html"'))
+        # The block is not inside a layout test: it prints for LLC and G.A.M.M.A alike.
+        self.assertNotIn("gamma", self.block().get("t-if"))
+        self.assertNotIn("not gamma", self.block().get("t-if"))
+
+    def test_company_notes_still_print_for_both_layouts(self):
+        self.assertIn('t-if="c.sf_notes_html"', self.text)
+
+
 class CombinedDescriptionTests(unittest.TestCase):
     """The Salesforce description on an invoice line: trimmed, and no brackets when it is empty or only spaces."""
 

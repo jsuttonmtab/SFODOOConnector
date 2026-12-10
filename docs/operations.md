@@ -466,6 +466,34 @@ exists only after the upgrade.
    prints once, as plain text, with no brackets or italics. A line with a different description still prints the product
    name, then the description in brackets.
 
+## Go-live checklist
+
+Check each item on the sandbox and again on production before go-live.
+
+- [ ] **Invoice terms are off for both companies.** Settings → Accounting → "Terms & Conditions" (`account.use_invoice_terms`)
+      must be unticked. When it is on, Odoo writes the company's default terms into the invoice narration, which the
+      invoice prints under "Additional information". The connector's API user cannot read this setting (HTTP 403 on
+      `ir.config_parameter`), so check it in the Odoo screen. As at 2026-12-10 the company "Terms & Conditions" text
+      (`invoice_terms`) is empty for mTab LLC and G.A.M.M.A, so nothing would print even if it were on. Keep the text empty.
+- [ ] Each company's invoice layout is set (mTab LLC: US Letter; G.A.M.M.A: A4), and the company Notes and payment text
+      are the ones Finance approved.
+- [ ] A Salesforce "Additional Information" value on one test order appears under "Additional information" on its invoice,
+      and an order with no value prints no such block.
+- [ ] Finance knows that the invoice narration is copied from the order **when the invoice is created**, and that a later
+      change to the Salesforce value does not reach an existing invoice. Edit the invoice's Terms and Conditions in Odoo.
+- [ ] Finance knows that a Salesforce value replaces the order's note on each sync run, so an edit made on the order note
+      is overwritten when Salesforce has a value. An empty Salesforce value leaves the note alone.
+
+## Upgrade to sf_connector 19.0.1.8.20 (invoice narration under "Additional information")
+
+1. `git pull --ff-only`, then Odoo: Apps → sf_connector → **Upgrade** (the invoice report changes). Then
+   `python3 -m connector.check_connections`.
+2. Print one invoice per company with an order that has "Additional Information" in Salesforce. The block appears above
+   the company Notes. Print one with no value: no block.
+3. Sync: an order whose Salesforce value is empty keeps its note. Run `python3 -m connector.sync_orders --dry-run` first
+   and check that no `note: … -> (empty)` change is listed.
+4. Go-live checklist above (terms flag, texts).
+
 ## Upgrade to sf_connector 19.0.1.8.19 (sent invoices follow the saved PDF, reissues replace, credit notes on)
 
 1. `git pull --ff-only`, then Odoo: Apps → sf_connector → **Upgrade** (adds `account.move.sf_saved_pdf`, which the
