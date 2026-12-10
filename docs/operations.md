@@ -466,6 +466,31 @@ exists only after the upgrade.
    prints once, as plain text, with no brackets or italics. A line with a different description still prints the product
    name, then the description in brackets.
 
+## Upgrade to sf_connector 19.0.1.8.19 (sent invoices follow the saved PDF, reissues replace, credit notes on)
+
+1. `git pull --ff-only`, then Odoo: Apps → sf_connector → **Upgrade** (adds `account.move.sf_saved_pdf`, which the
+   connector calls). Do this before the connector runs. Then `python3 -m connector.check_connections`.
+2. Config: `SF_INVOICE_PDF_REFUNDS` now defaults to **true**. To keep credit notes off, set `SF_INVOICE_PDF_REFUNDS=false`
+   in `connector/.env` before the next run.
+3. **Dry run first, for the whole step:** `python3 -m connector.sync_orders --dry-run` (with `SF_INVOICE_PDF=true`).
+   Expect these lines to be counted, not written:
+   - `replace … on <opportunity>` lines for **sent** invoices whose saved PDF differs from the one on Salesforce. In the
+     sandbox the only sent invoice is G.A.M.M.A INV/2026/00001 (id 3). Production has none sent yet.
+   - `render … ` for unsent invoices with a changed render key, as before.
+   - `locked … (payment state …): not replaced` for paid invoices, and `no opportunity … skipped` for credit notes with no
+     opportunity.
+   Check the summary (`Invoice PDFs (dry run, …)`) and approve the replacements before the real run.
+4. Real run: the same command without `--dry-run`. The summary line now also counts `no opportunity`.
+5. Rules that changed:
+   - **A reissue replaces the Salesforce copy.** Reset to Draft detaches Odoo's saved PDF. A re-posted invoice that is not
+     yet re-sent is not sent again, and gets a fresh render on Salesforce (the corrected invoice). Once it is sent, the
+     saved PDF is uploaded.
+   - **Settings and footer changes never rewrite a sent invoice.** Only a changed saved PDF replaces it.
+   - **Paid and never sent:** rendered once if nothing is on Salesforce, then frozen while paid.
+   - **Drafts** are not attached and are not failures.
+   - **Credit notes** are attached to their opportunity: by Reverse (the sale lines are copied), or by the invoice they
+     reverse. A credit note with neither is reported as `no opportunity` and skipped.
+
 ## Upgrade to sf_connector 19.0.1.8.18 (Send wizard and Generate)
 
 1. `git pull --ff-only`, then Odoo: Apps → sf_connector → **Upgrade**. The two company invoice reports (mTab LLC and

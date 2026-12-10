@@ -204,6 +204,33 @@ class AccountMove(models.Model):
             keys[move.id] = hashlib.sha256("\n".join(parts).encode('utf-8')).hexdigest()
         return keys
 
+    def sf_saved_pdf(self, with_pdf=True):
+        """The PDF Odoo saved from a Send (invoice_pdf_report_file, the one the customer was sent), for posted customer
+        invoices and credit notes that have one. Nothing is rendered: an invoice without a saved PDF is left out of the
+        result. Returns one dict per invoice: id, name, filename, checksum (SHA-256, render time blanked) and, when
+        with_pdf is true, pdf_base64. with_pdf False is for the checksum alone. Record rules apply."""
+        self.check_access('read')
+        result = []
+        for move in self:
+            if move.move_type not in SF_PDF_TYPES or move.state != 'posted':
+                raise UserError(
+                    f"Only posted customer invoices and credit notes have a saved PDF ({move.name or move.id}).")
+            attachment = move.sudo().invoice_pdf_report_id
+            if not attachment:
+                continue
+            pdf = attachment.sudo().raw or b''
+            name = move.name or f'INV{move.id}'
+            row = {
+                'id': move.id,
+                'name': name,
+                'filename': f"{name.replace('/', '-')}.pdf",
+                'checksum': normalised_checksum(pdf),
+            }
+            if with_pdf:
+                row['pdf_base64'] = base64.b64encode(pdf).decode('ascii')
+            result.append(row)
+        return result
+
     def sf_invoice_pdf(self):
         """Render the invoice report (the one Print uses) for posted customer invoices and credit notes. Called by
         the connector through JSON-2. Returns one dict per invoice: id, name, filename ("/" replaced by "-", with

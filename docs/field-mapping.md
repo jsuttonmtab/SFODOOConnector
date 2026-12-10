@@ -486,21 +486,35 @@ not allowed in filenames (e.g. `/`).
   `Attachment` records, none carry Files. Names `INV000980.pdf`, `INVG011498.pdf`; `ContentType` empty; body
   75–94 KB; created by the integration user (Mike Martin's account). The integration user can create and update
   Attachments (describe: createable, updateable).
-- Each posted customer invoice (`out_invoice`; `out_refund` when `SF_INVOICE_PDF_REFUNDS` is true) linked to a
+- Each posted customer invoice (`out_invoice`; `out_refund` when `SF_INVOICE_PDF_REFUNDS` is true, the default) linked to a
   synced order is attached to that order's opportunity as `<invoice number>.pdf`, "/" replaced by "-". An invoice
   on two orders is attached once to each opportunity.
-- The PDF is the standard customer invoice report, rendered by `account.move.sf_invoice_pdf` (JSON-2). Its SHA-256
+- Which PDF (19.0.1.8.19, `invoice_source`):
+  - **Sent** (`invoice_pdf_report_id` set: Odoo saved a PDF from a Send, by email or by download): the connector uploads
+    exactly Odoo's saved PDF (`account.move.sf_saved_pdf`, no render). The Salesforce copy is replaced only when that
+    saved PDF changes: a reset to draft, a correction, and a new Send. Settings and footer changes never rewrite it.
+  - **Paid, not sent** (`payment_state` other than `not_paid`, no saved PDF): frozen. If nothing is on Salesforce yet,
+    the invoice is rendered once and its checksum recorded. While paid, a present file is never replaced; a missing one
+    is re-attached only with the content recorded.
+  - **Otherwise** (not sent, unpaid): rendered by `account.move.sf_invoice_pdf` (JSON-2) and replaced when the render key
+    or the content changes (see below).
+  - **Draft** invoices are not targets (only posted ones are read), so nothing is attached or replaced while a reissue
+    is in draft. A reset-and-re-posted invoice that is not yet re-sent is "not sent" again and gets a fresh render.
+  - **Credit notes** (19.0.1.8.19): one made by Reverse (Credit Note button) copies the sale lines, so it links to the
+    order's opportunity directly. A manual credit note with no sale line follows `reversed_entry_id` (the invoice it
+    reverses). One with neither is skipped and reported as `no opportunity`; it is not a failure.
+- The render (where rendered) is the standard customer invoice report, rendered by `account.move.sf_invoice_pdf` (JSON-2). Its SHA-256
   is stored on the invoice (`sf_pdf_checksum`), with `sf_pdf_sent_at`. From 19.0.1.8.17 the checksum is taken with the
   PDF's render time blanked (`/CreationDate`), because wkhtmltopdf writes that to the second; two renders of the same
   content therefore match.
 - Ownership (19.0.1.8.17): the Salesforce Attachment Id of each file the connector creates is recorded per opportunity
   (`sf_pdf_attachment_ids`, JSON). Only a recorded file is replaced. A same-name file that is not recorded is left
   untouched, logged as an ERROR, and counted as failed. Nothing is deleted.
-- Lock (19.0.1.8.17): locked once Odoo has saved a PDF from a Send (`invoice_pdf_report_id`, set only by the Send
-  pipeline; Print and the connector's upload do not set it) or its `payment_state` is not
-  `not_paid`. A locked invoice's file is never replaced; a missing one is attached again only with the content last sent.
-  `--refresh-pdfs` does not bypass the lock.
-- Unchanged: skipped without rendering when the PDF was sent after the invoice last changed (`write_date` no later than
+- Lock (19.0.1.8.19; replaces the 19.0.1.8.17 lock): a paid invoice that was not sent is frozen (see "Which PDF"). A
+  sent invoice is not locked: its copy follows Odoo's saved PDF, so a reissue reaches Salesforce. `--refresh-pdfs`
+  does not bypass the paid freeze, and does not apply to a sent invoice (its saved PDF is not rendered again).
+- Unchanged (sent invoices): skipped with no render when the saved PDF's checksum equals the recorded one and the file is on
+  every opportunity. (Unpaid, unsent invoices:) skipped without rendering when the PDF was sent after the invoice last changed (`write_date` no later than
   `sf_pdf_sent_at`, 60 s allowance for the connector's own write). Otherwise rendered and compared with the attachment
   (name, size and checksum). Changed (reset and re-posted): the attachment of the same name is replaced (PATCH on
   `Attachment.Body`); no second one is added.
@@ -605,6 +619,7 @@ sf data query --query "SELECT ContentDocument.Title, ContentDocument.FileExtensi
 | 2026-11-17 | Information-only lines stay on the order and are invoiced at 0, but are not printed on the invoice or the quotation/sales order PDF. They still create deliverables | Finance and Salesforce admin (test session) |
 | 2026-11-23 | Order pricelist: the billing company's own pricelist in the currency, else a shared one (no company, e.g. "Default (USD)"). Another company's is never used; none is created. An existing order keeps its current pricelist when it is its company's or shared; only another company's stops the order | Finance and Salesforce admin (sandbox test) |
 | 2026-12-09 | Send wizard and Generate (19.0.1.8.18): both company invoice reports set `is_invoice_report`, so Odoo offers and accepts them. Odoo's check had refused every Generate, download-only included, and the wizard showed no layout. For a customer invoice or credit note the wizard offers only the move's own company report (mTab LLC or G.A.M.M.A), and that is the default; Odoo's standard layouts are not offered. Bills and mixed selections keep Odoo's choices | Finance |
+| 2026-12-10 | Invoice PDFs (19.0.1.8.19): a reissued invoice replaces its Salesforce PDF, as NetSuite does. A sent invoice (Odoo saved a PDF from a Send, by email or by download) uploads exactly that saved PDF, and the Salesforce copy changes only when the saved PDF changes (reset to draft, correction, new Send). Settings and footer changes never rewrite a sent invoice. A paid invoice that was not sent is frozen at what is on Salesforce (rendered once if nothing is there). Drafts are not attached. Credit notes are attached to their opportunity by their sale lines (Reverse copies them), else by the invoice they reverse; one with neither is reported as "no opportunity". `SF_INVOICE_PDF_REFUNDS` defaults to true again | Finance |
 | 2026-12-08 | Invoice PDFs (19.0.1.8.17): the connector replaces only Salesforce files whose Attachment Id it recorded at upload; a same-name file that is not ours is left untouched, logged as an ERROR, and counted as failed. Invoices with a saved send PDF (`invoice_pdf_report_id`: emailed or manual Send; not Print, not the connector's upload) or with a payment state other than `not_paid` are locked: never replaced; a missing file is re-attached only with the content last sent. `--refresh-pdfs` does not bypass the lock. The PDF checksum ignores the render time. `SF_INVOICE_PDF_REFUNDS` defaults to false until Finance decides on credit notes | Finance |
 | 2026-11-23 | Invoice PDFs: an invoice is skipped only when its send was recorded with the current render key (module version, report, company invoice settings) and after its last change. Otherwise it is rendered and sent again, and the reason is printed. `sync_orders --opportunity <SF_ID> --refresh-pdfs` re-renders and replaces that opportunity's invoice PDFs whatever is stored | Finance |
 | 2026-11-17 | The Salesforce description (Combined_Product_Description__c) is its own field, sf_combined_description. The line name is the product name only, so the product appears once; the description is printed after it | Finance and Salesforce admin (test session) |

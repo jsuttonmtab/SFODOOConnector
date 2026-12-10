@@ -5,6 +5,7 @@ The modules are loaded against a stand-in for odoo (base classes and the environ
 
 Run from the repo root:  python -m unittest connector.test_invoice_send_and_print
 """
+import base64
 import importlib.util
 import sys
 import types
@@ -304,6 +305,69 @@ class SendCheckTests(unittest.TestCase):
     def test_default_is_the_move_company_report(self):
         self.assertIs(self.default_for(Company(1, "llc")), LLC_REPORT)
         self.assertIs(self.default_for(Company(2, "gamma")), GAMMA_REPORT)
+
+
+class SavedPdfMethodTests(unittest.TestCase):
+    """sf_saved_pdf (19.0.1.8.19): Odoo's saved send PDF for the connector. Nothing is rendered; an invoice with no saved
+    PDF is left out; a draft or a bill is refused."""
+
+    class Attachment:
+        def __init__(self, raw):
+            self.raw = raw
+
+        def sudo(self):
+            return self
+
+    class Records(list):
+        def check_access(self, operation):
+            pass
+
+    class Move:
+        def __init__(self, mid, name, move_type="out_invoice", state="posted", saved=None):
+            self.id = mid
+            self.name = name
+            self.move_type = move_type
+            self.state = state
+            self._saved = SavedPdfMethodTests.Attachment(saved) if saved is not None else None
+
+        @property
+        def invoice_pdf_report_id(self):
+            return self._saved
+
+        def sudo(self):
+            return self
+
+    def setUp(self):
+        self.module = load("account_move_saved_under_test", "account_move.py", object)
+
+    def call(self, *moves, with_pdf=True):
+        return self.module.AccountMove.sf_saved_pdf(self.Records(moves), with_pdf=with_pdf)
+
+    def test_returns_the_saved_pdf_bytes_and_its_checksum(self):
+        pdf = b"%PDF-1.4 saved send"
+        (row,) = self.call(self.Move(1, "INV/2026/00001", saved=pdf))
+        self.assertEqual(row["name"], "INV/2026/00001")
+        self.assertEqual(row["filename"], "INV-2026-00001.pdf")
+        self.assertEqual(base64.b64decode(row["pdf_base64"]), pdf)
+        self.assertEqual(row["checksum"], self.module.normalised_checksum(pdf))
+
+    def test_with_pdf_false_gives_the_checksum_only(self):
+        (row,) = self.call(self.Move(1, "INV/2026/00001", saved=b"%PDF-1.4 x"), with_pdf=False)
+        self.assertNotIn("pdf_base64", row)
+        self.assertIn("checksum", row)
+
+    def test_an_invoice_without_a_saved_pdf_is_left_out(self):
+        self.assertEqual(self.call(self.Move(1, "INV/2026/00001")), [])
+
+    def test_a_credit_note_with_a_saved_pdf_is_returned(self):
+        (row,) = self.call(self.Move(2, "RINV/2026/00001", move_type="out_refund", saved=b"%PDF-1.4 refund"))
+        self.assertEqual(row["filename"], "RINV-2026-00001.pdf")
+
+    def test_a_draft_or_a_bill_is_refused(self):
+        with self.assertRaises(self.module.UserError):
+            self.call(self.Move(1, "INV/2026/00001", state="draft", saved=b"%PDF-1.4"))
+        with self.assertRaises(self.module.UserError):
+            self.call(self.Move(3, "BILL/2026/00001", move_type="in_invoice", saved=b"%PDF-1.4"))
 
 
 if __name__ == "__main__":

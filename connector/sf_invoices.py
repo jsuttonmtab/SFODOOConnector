@@ -38,7 +38,8 @@ from .sf_client import SalesforceError, check_org
 
 INVOICE_TYPES = ("out_invoice", "out_refund")
 MOVE_FIELDS = ["id", "name", "move_type", "state", "write_date", "sf_pdf_checksum", "sf_pdf_sent_at",
-               "sf_pdf_render_key", "sf_pdf_attachment_ids", "invoice_pdf_report_id", "payment_state"]
+               "sf_pdf_render_key", "sf_pdf_attachment_ids", "invoice_pdf_report_id", "payment_state",
+               "reversed_entry_id"]
 ID_BATCH = 500
 OPP_BATCH = 150
 # An invoice changed after it was sent is one whose write_date is later than sf_pdf_sent_at. Recording the send
@@ -72,16 +73,20 @@ def _sent_since_change(move):
     return bool(sent and changed and changed <= sent + SENT_TOLERANCE)
 
 
-def lock_reason(move):
-    """Why this invoice's Salesforce PDF is locked (never replaced, and re-attached only with the same content), or None.
-    Locked once Odoo has saved a PDF from a Send (invoice_pdf_report_id: an email or a manual send; not Print, and not this
-    connector's upload), or once its payment state is anything other than not_paid."""
+def invoice_source(move):
+    """Which PDF this invoice's Salesforce copy follows (19.0.1.8.19):
+    "saved": Odoo saved a PDF from a Send (invoice_pdf_report_id). The customer was sent that PDF, so the connector uploads
+             exactly that PDF, and replaces the Salesforce copy only when the saved PDF changes (a reset to draft, a
+             correction, a new send).
+    "paid": the payment state is anything other than not_paid, and no PDF was sent. The Salesforce copy is frozen at what
+            is there when the invoice becomes paid (the first upload, if nothing was there): never replaced while paid.
+    "render": neither. The connector renders the invoice, and replaces the copy when the render key or the content changes.
+    """
     if move.get("invoice_pdf_report_id"):
-        return "sent (Odoo saved a PDF from a Send)"
-    payment = move.get("payment_state") or "not_paid"
-    if payment != "not_paid":
-        return f"payment state {payment}"
-    return None
+        return "saved"
+    if (move.get("payment_state") or "not_paid") != "not_paid":
+        return "paid"
+    return "render"
 
 
 def attachment_map(move):
@@ -161,7 +166,24 @@ def invoice_targets(odoo, opportunity=None, refunds=True):
         for move in odoo.search_read("account.move", [("id", "in", chunk), ("state", "=", "posted"),
                                                       ("move_type", "in", types)], MOVE_FIELDS):
             targets[move["id"]] = {"move": move, "opps": linked[move["id"]]}
+    if refunds:
+        # A credit note with no sale line of its own (Reverse copies the lines, so this is a manual one) follows the
+        # invoice it reverses (reversed_entry_id), when that invoice is on an opportunity.
+        for chunk in _batches(list(linked), ID_BATCH):
+            for refund in odoo.search_read("account.move", [("reversed_entry_id", "in", chunk),
+                                                            ("move_type", "=", "out_refund"), ("state", "=", "posted")],
+                                           MOVE_FIELDS):
+                original = m2o_id(refund["reversed_entry_id"])
+                if refund["id"] not in targets and original in linked:
+                    targets[refund["id"]] = {"move": refund, "opps": linked[original]}
     return targets
+
+
+def refunds_without_opportunity(odoo, targets):
+    """Posted credit notes that are not targets: no sale line and no reversed invoice on an opportunity. They are skipped
+    and reported as "no opportunity", not failed."""
+    rows = odoo.search_read("account.move", [("move_type", "=", "out_refund"), ("state", "=", "posted")], MOVE_FIELDS)
+    return [row for row in rows if row["id"] not in targets]
 
 
 def existing_attachments(sf, opp_ids):
@@ -178,12 +200,21 @@ def _now():
     return datetime.now(timezone.utc).strftime(STAMP)
 
 
+def fetch_saved(odoo, move_id, with_pdf):
+    """Odoo's saved send PDF for one invoice: {id, name, filename, checksum, pdf_base64 when with_pdf}, or None when the
+    invoice has none. Nothing is rendered."""
+    rows = odoo.call("account.move", "sf_saved_pdf", ids=[move_id], with_pdf=with_pdf) or []
+    return rows[0] if rows else None
+
+
 def write_invoice_pdfs(sf, odoo, dry_run, opportunity=None, refresh=False):
     """Attach the posted customer invoices of synced orders to their opportunities. Prints one line per
     invoice and opportunity and a summary. Returns the number of records that failed (0 if the step was off).
 
+    Per invoice (invoice_source): a sent invoice uploads Odoo's saved send PDF and replaces the Salesforce copy only
+    when that PDF changes; a paid invoice that was not sent is frozen; any other invoice is rendered as before.
     refresh: render the invoices again and replace our own files, even when the stored send looks current. Only for one
-    opportunity (the caller checks; this refuses the rest too). The lock still applies."""
+    opportunity (the caller checks; this refuses the rest too). It does not apply to sent or paid invoices."""
     if not config.SF_INVOICE_PDF:
         print("Invoice PDFs off (SF_INVOICE_PDF is not true): nothing attached")
         return 0
@@ -195,11 +226,18 @@ def write_invoice_pdfs(sf, odoo, dry_run, opportunity=None, refresh=False):
     try:
         check_org(sf, dry_run, log=False)
         targets = invoice_targets(odoo, opportunity, config.SF_INVOICE_PDF_REFUNDS)
+        no_opportunity = [] if opportunity or not config.SF_INVOICE_PDF_REFUNDS \
+            else refunds_without_opportunity(odoo, targets)
         attachments = existing_attachments(sf, {opp for t in targets.values() for opp in t["opps"]})
         keys = render_keys(odoo, targets)
     except (SalesforceError, OdooError) as err:
         print(f"Invoice PDFs stopped: {err}")
         return 0
+
+    for row in no_opportunity:
+        counts["no_opportunity"] += 1
+        print(f"no opportunity {attachment_name(row['name'])}: skipped (no sale line and no reversed invoice on an "
+              f"opportunity)")
 
     prefix = "[dry-run] would " if dry_run else ""
     for move_id in sorted(targets):
@@ -208,14 +246,9 @@ def write_invoice_pdfs(sf, odoo, dry_run, opportunity=None, refresh=False):
         key = keys.get(str(move_id))
         ours = attachment_map(move)
         states = {opp: opportunity_state(attachments.get((opp, name), []), ours.get(opp)) for opp in opps}
-        lock = lock_reason(move)
-
-        reason = render_reason(move, key, all(s == "present" for s, _ in states.values()), refresh)
-        if reason is None:
-            counts["unchanged"] += len(opps)
-            for opp in opps:
-                print(f"unchanged {name} on {opp} (sent with the current settings since the invoice last changed)")
-            continue
+        source = invoice_source(move)
+        payment = move.get("payment_state") or "not_paid"
+        note = "sent (Odoo saved a PDF from a Send)" if source == "saved" else f"payment state {payment}"
 
         # A same-name file that is not ours is never touched.
         for opp in opps:
@@ -227,42 +260,83 @@ def write_invoice_pdfs(sf, odoo, dry_run, opportunity=None, refresh=False):
                 failed.append((opp, move["name"], message))
                 print(f"{message} ({move['name']} on {opp})")
 
-        # Locked: our file on the opportunity is left as it is.
-        for opp in opps:
-            if lock and states[opp][0] == "present":
-                counts["locked"] += 1
-                print(f"locked {name} on {opp} ({lock}): not replaced")
-        needs = [opp for opp in opps if states[opp][0] != "foreign" and not (lock and states[opp][0] == "present")]
-        if not needs:
-            continue
+        if all(s == "foreign" for s, _ in states.values()):
+            continue  # nothing this connector may touch: no render, no upload
+        all_present = all(s == "present" for s, _ in states.values())
+        recorded = move.get("sf_pdf_checksum")
 
-        print(f"render {name}: {reason}")
+        if source == "paid":
+            # Frozen: present files stay as they are. Only a missing file is looked at, and only when it can be
+            # re-attached with the content last recorded (or, when nothing was ever recorded, uploaded once).
+            missing = [opp for opp in opps if states[opp][0] == "missing"]
+            for opp in opps:
+                if states[opp][0] == "present":
+                    counts["locked"] += 1
+                    print(f"locked {name} on {opp} ({note}): not replaced")
+            if not missing:
+                continue
+
+        if source == "saved":
+            info = fetch_saved(odoo, move_id, with_pdf=False)
+            if info is None:
+                for opp in opps:
+                    counts["failed"] += 1
+                    failed.append((opp, move["name"], "Odoo has no saved PDF for this invoice"))
+                continue
+            if all_present and recorded == info["checksum"]:
+                for opp in opps:
+                    counts["unchanged"] += 1
+                    print(f"unchanged {name} on {opp} (Odoo's saved PDF is the one on Salesforce)")
+                continue
+            reason = "Odoo's saved PDF is new or changed since it was uploaded"
+            rendered = None
+        elif source == "paid":
+            reason = f"{note}, not sent: missing on Salesforce (frozen copy)"
+            rendered = None
+        else:
+            reason = render_reason(move, key, all_present, refresh)
+            if reason is None:
+                counts["unchanged"] += len(opps)
+                for opp in opps:
+                    print(f"unchanged {name} on {opp} (sent with the current settings since the invoice last changed)")
+                continue
+
+        print(f"render {name}: {reason}" if source == "render" else f"upload {name}: {reason}")
         try:
-            rendered = odoo.call("account.move", "sf_invoice_pdf", ids=[move_id])[0]
+            if source == "saved":
+                info = fetch_saved(odoo, move_id, with_pdf=True)
+                body, checksum = info["pdf_base64"], info["checksum"]
+            else:
+                rendered = odoo.call("account.move", "sf_invoice_pdf", ids=[move_id])[0]
+                body, checksum = rendered["pdf_base64"], rendered["checksum"]
         except OdooError as err:
-            for opp in needs:
+            for opp in opps:
                 counts["failed"] += 1
-                failed.append((opp, move["name"], f"could not render the invoice PDF: {err}"))
+                failed.append((opp, move["name"], f"could not get the invoice PDF: {err}"))
             continue
-        body, checksum = rendered["pdf_base64"], rendered["checksum"]
         size = len(base64.b64decode(body))
         new_ids = dict(ours)
         move_ok = True
         blocked = False
-        for opp in needs:
+        for opp in opps:
             state, row = states[opp]
+            if state == "foreign":
+                continue
             if state == "present":
-                if not refresh and move.get("sf_pdf_checksum") == checksum and row["BodyLength"] == size:
-                    counts["unchanged"] += 1
-                    print(f"unchanged {name} on {opp}")
-                    continue
+                if source == "paid":
+                    continue  # already reported as locked
+                if not refresh or source == "saved":
+                    if recorded == checksum and row["BodyLength"] == size:
+                        counts["unchanged"] += 1
+                        print(f"unchanged {name} on {opp}")
+                        continue
                 action = "replace"
-            elif lock:
-                # Locked and missing: re-attach only the content that was sent; a changed PDF is not sent.
-                if move.get("sf_pdf_checksum") != checksum:
+            elif source == "paid" and recorded:
+                # Frozen and missing: re-attach only the content that was recorded; a changed PDF is not uploaded.
+                if recorded != checksum:
                     counts["locked"] += 1
                     blocked = True
-                    print(f"locked {name} on {opp} ({lock}): missing on Salesforce and changed since it was sent: "
+                    print(f"locked {name} on {opp} ({note}): missing on Salesforce and changed since it was recorded: "
                           f"not re-attached")
                     continue
                 action = "reattach"
@@ -295,7 +369,7 @@ def write_invoice_pdfs(sf, odoo, dry_run, opportunity=None, refresh=False):
         vals = {}
         if new_ids != ours:
             vals["sf_pdf_attachment_ids"] = json.dumps(new_ids, sort_keys=True)
-        if move_ok and not blocked:  # record the send, so the next run can skip this invoice without rendering
+        if move_ok and not blocked:  # record what is on Salesforce, so the next run can skip this invoice
             vals.update({"sf_pdf_checksum": checksum, "sf_pdf_sent_at": _now(), "sf_pdf_render_key": key or ""})
         if vals:
             try:
@@ -307,7 +381,7 @@ def write_invoice_pdfs(sf, odoo, dry_run, opportunity=None, refresh=False):
     mode = "dry run, nothing written" if dry_run else "written to Salesforce"
     print(f"\nInvoice PDFs ({mode}): attached {counts['attached']}, re-attached {counts['reattached']}, "
           f"replaced {counts['replaced']}, unchanged {counts['unchanged']}, locked {counts['locked']}, "
-          f"failed {counts['failed']}")
+          f"no opportunity {counts['no_opportunity']}, failed {counts['failed']}")
     for opp, invoice, message in failed:
         print(f"  FAILED {invoice} on {opp}: {message}")
     return counts["failed"]
